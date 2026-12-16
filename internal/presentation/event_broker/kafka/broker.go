@@ -32,6 +32,7 @@ type broker struct {
 	group, deadLetter string
 	mu                sync.Mutex
 	readers           []*kafka.Reader
+	retryWorkers      resilience.KafkaRetryQueueWorkers
 	writers           map[string]*kafka.Writer
 	db                *sqlx.DB
 }
@@ -104,13 +105,11 @@ func (b *broker) RunPullConsumer(ctx context.Context, cfg config.PullConsumerCon
 	if strings.TrimSpace(cfg.GroupID) != "" {
 		return b.runExplicitConsumerGroup(ctx, cfg, handler, groupID)
 	}
-	go func() {
-		_ = (resilience.KafkaRetryQueueConfig{Brokers: b.brokers, Group: groupID, MaxAttempts: resilience.DefaultRetryPolicy.MaxAttempts}).Run(ctx)
-	}()
-	r := kafka.NewReader(kafka.ReaderConfig{
+	b.retryWorkers.Start(ctx, resilience.KafkaRetryQueueConfig{Brokers: b.brokers, Group: groupID, MaxAttempts: resilience.DefaultRetryPolicy.MaxAttempts}, nil)
+	r := kafka.NewReader(kafkaprop.ConsumerReaderConfig(kafka.ReaderConfig{
 		Brokers: b.brokers, Topic: cfg.Subject, GroupID: groupID,
 		MinBytes: 1, MaxBytes: 16 << 20, MaxWait: 50 * time.Millisecond, StartOffset: kafka.FirstOffset,
-	})
+	}))
 	b.mu.Lock()
 	b.readers = append(b.readers, r)
 	b.mu.Unlock()
@@ -138,7 +137,15 @@ func (b *broker) RunPullConsumer(ctx context.Context, cfg config.PullConsumerCon
 		}
 		payload, _, unwrapErr := commonevents.Unwrap(msg.Value)
 		if unwrapErr != nil {
-			return b.deadLetterMessage(ctx, cfg.Subject, msg, attempts, unwrapErr)
+			if err := resilience.CommitAfterDeadLetter(ctx,
+				func(commitCtx context.Context) error {
+					return b.deadLetterMessage(commitCtx, cfg.Subject, msg, attempts, unwrapErr)
+				},
+				func(commitCtx context.Context) error { return r.CommitMessages(commitCtx, msg) },
+			); err != nil {
+				return err
+			}
+			continue
 		}
 		transportkafka.Consumed(cfg.Subject, msg.Partition, msg.Offset, attempts, payload)
 		err = handler(kafkaprop.Context(ctx, msg.Headers), cfg.Subject, payload)
@@ -156,7 +163,15 @@ func (b *broker) RunPullConsumer(ctx context.Context, cfg config.PullConsumerCon
 				}
 				continue
 			}
-			return b.deadLetterMessage(ctx, cfg.Subject, msg, attempts, err)
+			if err := resilience.CommitAfterDeadLetter(ctx,
+				func(commitCtx context.Context) error {
+					return b.deadLetterMessage(commitCtx, cfg.Subject, msg, attempts, err)
+				},
+				func(commitCtx context.Context) error { return r.CommitMessages(commitCtx, msg) },
+			); err != nil {
+				return err
+			}
+			continue
 		}
 		if err := r.CommitMessages(ctx, msg); err != nil {
 			return err
@@ -201,7 +216,7 @@ func (b *broker) runProjectionBatchConsumer(ctx context.Context, cfg config.Pull
 	if groupID == "" {
 		groupID = strings.TrimSpace(b.group) + "-" + strings.TrimSpace(cfg.Subject)
 	}
-	r := kafka.NewReader(kafka.ReaderConfig{Brokers: b.brokers, Topic: cfg.Subject, GroupID: groupID, MinBytes: 1, MaxBytes: 16 << 20, MaxWait: 50 * time.Millisecond, StartOffset: kafka.FirstOffset})
+	r := kafka.NewReader(kafkaprop.ConsumerReaderConfig(kafka.ReaderConfig{Brokers: b.brokers, Topic: cfg.Subject, GroupID: groupID, MinBytes: 1, MaxBytes: 16 << 20, MaxWait: 50 * time.Millisecond, StartOffset: kafka.FirstOffset}))
 	defer r.Close()
 	dlqWriter := &kafka.Writer{Addr: kafka.TCP(b.brokers...), Topic: b.deadLetter, Balancer: &kafka.Hash{}, WriteTimeout: 5 * time.Second}
 	defer dlqWriter.Close()
